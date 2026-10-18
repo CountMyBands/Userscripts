@@ -8,7 +8,7 @@ A small collection of [Tampermonkey](https://www.tampermonkey.net/) userscripts 
 | --- | --- |
 | [`ranks.user.js`](ranks.user.js) | Adds a rank number (`#1`, `#2`, `...`) overlay to each game thumbnail on the charts page. |
 | [`redirect.user.js`](redirect.user.js) | Rewrites `/charts` links so they open the all-device, all-country view by default. |
-| [`revenue.user.js`](revenue.user.js) | Adds estimated revenue from a configured provider API to Roblox chart game cards. |
+| [`revenue.user.js`](revenue.user.js) | Adds estimated revenue from a configured provider API to Roblox chart game cards and game page thumbnails. |
 | [`search.user.js`](search.user.js) | Adds a search bar to the Top Earning page for filtering games by name. |
 
 ## Installation

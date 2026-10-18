@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         Roblox Charts Revenue
 // @namespace    https://github.com/CountMyBands/Userscripts
-// @version      2.2
-// @description  Adds estimated revenue under each game title on the Roblox charts page
+// @version      2.3
+// @description  Adds estimated revenue to game thumbnails on the Roblox charts page and game pages
 // @author       CountMyBands
 // @homepageURL  https://github.com/CountMyBands/Userscripts
 // @icon         https://www.roblox.com/favicon.ico
 // @match        https://www.roblox.com/charts*
 // @match        https://www.roblox.com/discover*
+// @match        https://www.roblox.com/games/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
 // @grant        GM_getValue
@@ -178,6 +179,15 @@
         box-shadow: 0 0 2px rgba(0,0,0,0.5);
         pointer-events: none; /* let clicks pass through to the game */
         white-space: nowrap;
+    }
+
+    /* Game page: Roblox stretches every direct child div of the carousel to all
+       four edges with an ID selector, so restate the corner offsets */
+    #game-details-carousel-container > .revenue-overlay {
+        top: auto;
+        right: auto;
+        bottom: 5px;
+        left: 5px;
     }
 
     .revenue-control-bar {
@@ -493,43 +503,71 @@
         });
     }
 
+    function isChartsPage() {
+        return window.location.href.includes('/charts');
+    }
+
+    function isGamePage() {
+        return /^\/games\/\d+/.test(window.location.pathname);
+    }
+
+    // Game page: the universeId lives on the server-rendered metadata element, and
+    // the badge goes on the thumbnail carousel.
+    function gamePageTarget() {
+        if (!isGamePage()) return null;
+        const meta = document.getElementById('game-detail-meta-data');
+        const universeId = meta ? meta.dataset.universeId : null;
+        const container = document.getElementById('game-details-carousel-container');
+        if (!universeId || !container) return null;
+        return { universeId, container };
+    }
+
+    function ensureOverlay(container, universeId) {
+        let revElem = container.querySelector('.revenue-overlay');
+        if (!revElem) {
+            revElem = document.createElement('div');
+            revElem.className = 'revenue-overlay';
+            container.appendChild(revElem);
+        }
+
+        // Tiles get recycled as you scroll; reset only when the game changes.
+        if (revElem.dataset.universeId !== universeId) {
+            revElem.dataset.universeId = universeId;
+            revElem.style.display = '';
+            revElem.textContent = '--';
+        }
+
+        // Hydrate from sessionStorage cache (no network) so reloads show values.
+        if (!revCache.has(universeId)) {
+            const ss = readSession(universeId);
+            if (ss !== undefined) revCache.set(universeId, ss);
+        }
+
+        return revElem;
+    }
+
     function updateRevenueOverlays() {
-        const gameGrid = document.querySelector('div[data-testid="game-grid"]');
-        if (!gameGrid) return Promise.resolve(false);
-
-        const gameCards = gameGrid.querySelectorAll('div[data-testid="game-tile"]');
         const pairs = [];
-        const ids = [];
 
-        gameCards.forEach((card) => {
-            const gameLink = card.querySelector('a.game-card-link');
-            const universeId = gameLink ? gameLink.id : null; // <a> id is the universeId
-            const thumbContainer = card.querySelector('.game-card-thumb-container');
-            if (!universeId || !thumbContainer) return;
+        const gameGrid = isChartsPage() && document.querySelector('div[data-testid="game-grid"]');
+        if (gameGrid) {
+            gameGrid.querySelectorAll('div[data-testid="game-tile"]').forEach((card) => {
+                const gameLink = card.querySelector('a.game-card-link');
+                const universeId = gameLink ? gameLink.id : null; // <a> id is the universeId
+                const thumbContainer = card.querySelector('.game-card-thumb-container');
+                if (!universeId || !thumbContainer) return;
 
-            let revElem = thumbContainer.querySelector('.revenue-overlay');
-            if (!revElem) {
-                revElem = document.createElement('div');
-                revElem.className = 'revenue-overlay';
-                thumbContainer.appendChild(revElem);
-            }
+                pairs.push({ revElem: ensureOverlay(thumbContainer, universeId), id: universeId });
+            });
+        }
 
-            // Tiles get recycled as you scroll; reset only when the game changes.
-            if (revElem.dataset.universeId !== universeId) {
-                revElem.dataset.universeId = universeId;
-                revElem.style.display = '';
-                revElem.textContent = '--';
-            }
+        const game = gamePageTarget();
+        if (game) {
+            pairs.push({ revElem: ensureOverlay(game.container, game.universeId), id: game.universeId });
+        }
 
-            // Hydrate from sessionStorage cache (no network) so reloads show values.
-            if (!revCache.has(universeId)) {
-                const ss = readSession(universeId);
-                if (ss !== undefined) revCache.set(universeId, ss);
-            }
-
-            pairs.push({ revElem, id: universeId });
-            ids.push(universeId);
-        });
+        if (!pairs.length) return Promise.resolve(false);
+        const ids = pairs.map(({ id }) => id);
 
         paint(pairs); // show anything cached right away
 
@@ -645,19 +683,46 @@
         observer.observe(gameGrid, { childList: true, subtree: true });
     }
 
-    function tryAttach() {
-        if (!window.location.href.includes('/charts')) return;
-        const gameGrid = document.querySelector('div[data-testid="game-grid"]');
-        if (gameGrid && !gameGrid.hasAttribute('data-revenue-observed')) {
-            gameGrid.setAttribute('data-revenue-observed', 'true');
-            console.log("Revenue: game grid found and observed.");
-            createControlBar();
-            updateRevenueOverlays();
-            observeGameGrid(gameGrid);
-            if (attachObserver) {
-                attachObserver.disconnect();
-                attachObserver = null;
+    // React renders the carousel into this container and can drop our badge, so
+    // re-add it whenever it goes missing.
+    function observeGameCarousel(container) {
+        const observer = new MutationObserver((mutations) => {
+            if (!container.querySelector('.revenue-overlay') ||
+                mutations.some((m) => m.type === 'childList' && !isRevenueUiMutation(m))) {
+                scheduleUpdateRevenueOverlays();
             }
+        });
+        observer.observe(container, { childList: true, subtree: true });
+    }
+
+    function stopAttachObserver() {
+        if (attachObserver) {
+            attachObserver.disconnect();
+            attachObserver = null;
+        }
+    }
+
+    function tryAttach() {
+        if (isChartsPage()) {
+            const gameGrid = document.querySelector('div[data-testid="game-grid"]');
+            if (gameGrid && !gameGrid.hasAttribute('data-revenue-observed')) {
+                gameGrid.setAttribute('data-revenue-observed', 'true');
+                console.log("Revenue: game grid found and observed.");
+                createControlBar();
+                updateRevenueOverlays();
+                observeGameGrid(gameGrid);
+                stopAttachObserver();
+            }
+            return;
+        }
+
+        const game = gamePageTarget();
+        if (game && !game.container.hasAttribute('data-revenue-observed')) {
+            game.container.setAttribute('data-revenue-observed', 'true');
+            console.log("Revenue: game page carousel found and observed.");
+            updateRevenueOverlays();
+            observeGameCarousel(game.container);
+            stopAttachObserver();
         }
     }
 
