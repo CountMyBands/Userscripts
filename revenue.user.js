@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Roblox Charts Revenue
 // @namespace    https://github.com/CountMyBands/Userscripts
-// @version      2.3
+// @version      2.4
 // @description  Adds estimated revenue to game thumbnails on the Roblox charts page and game pages
 // @author       CountMyBands
 // @homepageURL  https://github.com/CountMyBands/Userscripts
@@ -511,6 +511,69 @@
         return /^\/games\/\d+/.test(window.location.pathname);
     }
 
+    // Roblox is A/B testing a server-driven UI (SDUI) charts page, so support
+    // it alongside the classic layout. Each layout knows how to find its grid,
+    // the tiles in it, each tile's universe ID and thumbnail container, and
+    // where the control bar goes.
+    const LAYOUTS = [
+        {
+            name: 'classic',
+            grid: () => document.querySelector('div[data-testid="game-grid"]'),
+            tiles: (grid) => grid.querySelectorAll('div[data-testid="game-tile"]'),
+            universeId: (tile) => {
+                const gameLink = tile.querySelector('a.game-card-link');
+                return gameLink ? gameLink.id : null; // <a> id is the universeId
+            },
+            thumb: (tile) => tile.querySelector('.game-card-thumb-container'),
+            insertControls: (bar) => {
+                const heading = document.querySelector('h1');
+                if (heading && heading.parentNode) {
+                    heading.parentNode.insertBefore(bar, heading.nextSibling);
+                }
+            },
+        },
+        {
+            name: 'sdui',
+            grid: () => {
+                const item = document.querySelector('.charts-sdui-page [data-testid="collection-grid-item"]');
+                return item ? item.parentElement : null;
+            },
+            tiles: (grid) => grid.querySelectorAll(':scope > [data-testid="collection-grid-item"]'),
+            universeId: (tile) => {
+                const gameLink = tile.querySelector('a.sdui-game-tile-primary[href]');
+                if (!gameLink) return null;
+                try { return new URL(gameLink.href).searchParams.get('universeId'); }
+                catch (e) { return null; }
+            },
+            thumb: (tile) => tile.querySelector('[data-testid="sdui-tile-image-container"]'),
+            insertControls: (bar, grid) => {
+                grid.parentNode.insertBefore(bar, grid);
+            },
+        },
+    ];
+
+    function findChart() {
+        if (!isChartsPage()) return null;
+        for (const layout of LAYOUTS) {
+            const grid = layout.grid();
+            if (grid) return { layout, grid };
+        }
+        return null;
+    }
+
+    // Every chart tile with a universe ID, in rank order.
+    function chartTiles() {
+        const chart = findChart();
+        if (!chart) return [];
+
+        const tiles = [];
+        chart.layout.tiles(chart.grid).forEach((tile) => {
+            const universeId = chart.layout.universeId(tile);
+            if (universeId) tiles.push({ universeId, thumb: chart.layout.thumb(tile) });
+        });
+        return tiles;
+    }
+
     // Game page: the universeId lives on the server-rendered metadata element, and
     // the badge goes on the thumbnail carousel.
     function gamePageTarget() {
@@ -549,17 +612,10 @@
     function updateRevenueOverlays() {
         const pairs = [];
 
-        const gameGrid = isChartsPage() && document.querySelector('div[data-testid="game-grid"]');
-        if (gameGrid) {
-            gameGrid.querySelectorAll('div[data-testid="game-tile"]').forEach((card) => {
-                const gameLink = card.querySelector('a.game-card-link');
-                const universeId = gameLink ? gameLink.id : null; // <a> id is the universeId
-                const thumbContainer = card.querySelector('.game-card-thumb-container');
-                if (!universeId || !thumbContainer) return;
-
-                pairs.push({ revElem: ensureOverlay(thumbContainer, universeId), id: universeId });
-            });
-        }
+        chartTiles().forEach(({ universeId, thumb }) => {
+            if (!thumb) return;
+            pairs.push({ revElem: ensureOverlay(thumb, universeId), id: universeId });
+        });
 
         const game = gamePageTarget();
         if (game) {
@@ -598,17 +654,7 @@
     }
 
     function visibleUniverseIds() {
-        const gameGrid = document.querySelector('div[data-testid="game-grid"]');
-        if (!gameGrid) return [];
-
-        const ids = [];
-        gameGrid.querySelectorAll('div[data-testid="game-tile"]').forEach((card) => {
-            const gameLink = card.querySelector('a.game-card-link');
-            const universeId = gameLink ? gameLink.id : null;
-            if (universeId) ids.push(universeId);
-        });
-
-        return Array.from(new Set(ids));
+        return Array.from(new Set(chartTiles().map(({ universeId }) => universeId)));
     }
 
     async function refreshVisibleRevenue(button) {
@@ -643,7 +689,7 @@
         }
     }
 
-    function createControlBar() {
+    function createControlBar(chart) {
         if (document.querySelector('.revenue-control-bar')) return;
 
         const bar = document.createElement('div');
@@ -662,10 +708,7 @@
             return;
         }
 
-        const heading = document.querySelector('h1');
-        if (heading && heading.parentNode) {
-            heading.parentNode.insertBefore(bar, heading.nextSibling);
-        }
+        chart.layout.insertControls(bar, chart.grid);
     }
 
     // ===========================
@@ -704,11 +747,12 @@
 
     function tryAttach() {
         if (isChartsPage()) {
-            const gameGrid = document.querySelector('div[data-testid="game-grid"]');
+            const chart = findChart();
+            const gameGrid = chart && chart.grid;
             if (gameGrid && !gameGrid.hasAttribute('data-revenue-observed')) {
                 gameGrid.setAttribute('data-revenue-observed', 'true');
-                console.log("Revenue: game grid found and observed.");
-                createControlBar();
+                console.log(`Revenue: game grid found and observed (${chart.layout.name} layout).`);
+                createControlBar(chart);
                 updateRevenueOverlays();
                 observeGameGrid(gameGrid);
                 stopAttachObserver();
