@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Roblox Charts Revenue
 // @namespace    https://github.com/CountMyBands/Userscripts
-// @version      2.4
+// @version      2.5
 // @description  Adds estimated revenue to game thumbnails on the Roblox charts page and game pages
 // @author       CountMyBands
 // @homepageURL  https://github.com/CountMyBands/Userscripts
@@ -15,7 +15,8 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @connect      *
-// @run-at       document-idle
+// @noframes
+// @run-at       document-start
 // @downloadURL  https://raw.githubusercontent.com/CountMyBands/Userscripts/main/revenue.user.js
 // @updateURL    https://raw.githubusercontent.com/CountMyBands/Userscripts/main/revenue.user.js
 // ==/UserScript==
@@ -23,16 +24,27 @@
 (function() {
     'use strict';
 
-    console.log("Revenue started.");
+    const API_PROVIDER_STORAGE_KEY = 'revenueProviderUrl';
+    const API_KEY_STORAGE_KEY = 'revenueApiKey';
+    const LS_CACHE_PREFIX = 'cmb_rev_cache_v2:';
+    const CACHE_FRESH_MS = 30 * 60 * 1000;       // 30 minutes fresh (0 network)
+    const CACHE_STALE_MS = 24 * 60 * 60 * 1000;  // 24 hours stale-while-revalidate
+    const CACHE_MAX_STORAGE_ENTRIES = 1000;      // localStorage cap (in-memory stays uncapped for active page)
+    const MAX_CONCURRENT = 4;                    // parallel chunk requests
+    const CHUNK = 100;                           // universe IDs per request; Worker default max is 100
+    const ERROR_COOLDOWN_MS = 15000;             // cooldown after auth or repeated failures
+    const RETRY_DELAY_MS = 400;                  // single retry backoff on transient errors
 
-    const API_PROVIDER_STORAGE_KEY = "revenueProviderUrl";
-    const API_KEY_STORAGE_KEY = "revenueApiKey";
-    const SS_PREFIX = "cmb_rev_usd_";       // sessionStorage cache key prefix
-    const SS_TTL_MS = 30 * 60 * 1000; // 30 minutes
-    const MAX_CONCURRENT = 2;          // max simultaneous API requests
-    const CHUNK = 100;                 // universe IDs per request; Worker default max is 100
+    const GAME_PATH_RE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?games\/\d+/i;
+    const CHARTS_PATH_RE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?charts(?:\/|$)/i;
+    const UNIVERSE_ID_RE = /[?&]universeId=(\d+)/;
+    const NUMERIC_ID_RE = /^\d+$/;
 
-    function storageGet(key, fallback = "") {
+    // ===========================
+    // 1. Settings (Atomic Save & Single-Prompt Guard)
+    // ===========================
+
+    function storageGet(key, fallback = '') {
         if (typeof GM_getValue === 'function') return GM_getValue(key, fallback);
         try { return localStorage.getItem(key) || fallback; } catch (e) { return fallback; }
     }
@@ -43,91 +55,107 @@
     }
 
     function normalizeApiKey(value) {
-        return typeof value === 'string' ? value.trim() : "";
+        return typeof value === 'string' ? value.trim() : '';
     }
 
     function normalizeProviderUrl(value) {
-        const raw = typeof value === 'string' ? value.trim() : "";
-        if (!raw) return "";
+        const raw = typeof value === 'string' ? value.trim() : '';
+        if (!raw) return '';
 
-        const withProtocol = /^https?:\/\//i.test(raw) ? raw : "https://" + raw;
+        const withProtocol = /^https?:\/\//i.test(raw) ? raw : 'https://' + raw;
         try {
             const url = new URL(withProtocol);
-            if (url.protocol !== "https:" && url.protocol !== "http:") return "";
-            if (!url.pathname || url.pathname === "/") url.pathname = "/metrics/revenue";
-            url.search = "";
-            url.hash = "";
+            if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+            if (!url.pathname || url.pathname === '/') url.pathname = '/metrics/revenue';
+            url.search = '';
+            url.hash = '';
             return url.toString();
         } catch (e) {
-            return "";
+            return '';
         }
     }
 
-    function promptForProvider(existingProvider = "") {
-        const value = prompt("Enter revenue API provider URL:", existingProvider);
-        const providerUrl = normalizeProviderUrl(value);
-        if (!providerUrl) return "";
-
-        storageSet(API_PROVIDER_STORAGE_KEY, providerUrl);
-        return providerUrl;
-    }
-
-    function promptForApiKey(existingKey = "") {
-        const value = prompt("Enter revenue API key:", existingKey);
-        const key = normalizeApiKey(value);
-        if (!key) return "";
-
-        storageSet(API_KEY_STORAGE_KEY, key);
-        return key;
-    }
-
-    function getProviderSettings() {
-        let providerUrl = normalizeProviderUrl(storageGet(API_PROVIDER_STORAGE_KEY, ""));
-        if (!providerUrl) providerUrl = promptForProvider();
+    // Collect and validate BOTH URL and API key before persisting either so a
+    // cancelled second prompt can never pair a new URL with the previous key.
+    function promptCredentials(existingProvider = '', existingKey = '') {
+        const rawProvider = prompt('Enter revenue API provider URL:', existingProvider);
+        const providerUrl = normalizeProviderUrl(rawProvider);
         if (!providerUrl) return null;
 
-        let apiKey = normalizeApiKey(storageGet(API_KEY_STORAGE_KEY, ""));
-        if (!apiKey) apiKey = promptForApiKey();
+        const rawKey = prompt('Enter revenue API key:', existingKey);
+        const apiKey = normalizeApiKey(rawKey);
         if (!apiKey) return null;
 
+        storageSet(API_PROVIDER_STORAGE_KEY, providerUrl);
+        storageSet(API_KEY_STORAGE_KEY, apiKey);
         return { providerUrl, apiKey };
+    }
+
+    let cachedSettings = null;
+    let promptDismissed = false;
+
+    function readSavedSettings() {
+        if (cachedSettings) return cachedSettings;
+        const providerUrl = normalizeProviderUrl(storageGet(API_PROVIDER_STORAGE_KEY, ''));
+        const apiKey = normalizeApiKey(storageGet(API_KEY_STORAGE_KEY, ''));
+        if (providerUrl && apiKey) {
+            cachedSettings = { providerUrl, apiKey };
+            return cachedSettings;
+        }
+        return null;
+    }
+
+    function getProviderSettings(allowPrompt) {
+        const saved = readSavedSettings();
+        if (saved) return saved;
+        if (!allowPrompt || promptDismissed) return null;
+
+        const existingProvider = normalizeProviderUrl(storageGet(API_PROVIDER_STORAGE_KEY, ''));
+        const existingKey = normalizeApiKey(storageGet(API_KEY_STORAGE_KEY, ''));
+        const creds = promptCredentials(existingProvider, existingKey);
+        if (!creds) {
+            promptDismissed = true;
+            return null;
+        }
+        cachedSettings = creds;
+        return cachedSettings;
     }
 
     function registerSettingsMenu() {
         const registerMenu = typeof GM_registerMenuCommand === 'function'
             ? GM_registerMenuCommand
-            : (typeof GM !== 'undefined' && GM && typeof GM.registerMenuCommand === 'function') ? GM.registerMenuCommand.bind(GM)
-            : null;
+            : (typeof GM !== 'undefined' && GM && typeof GM.registerMenuCommand === 'function')
+                ? GM.registerMenuCommand.bind(GM)
+                : null;
 
         if (!registerMenu) return;
 
-        registerMenu("Set Revenue Provider and API Key", () => {
-            const currentProvider = normalizeProviderUrl(storageGet(API_PROVIDER_STORAGE_KEY, ""));
-            const currentKey = normalizeApiKey(storageGet(API_KEY_STORAGE_KEY, ""));
-            const nextProvider = promptForProvider(currentProvider);
-            if (!nextProvider) return;
-            const nextKey = promptForApiKey(currentKey);
-            if (!nextKey) return;
+        registerMenu('Set Revenue Provider and API Key', () => {
+            const currentProvider = normalizeProviderUrl(storageGet(API_PROVIDER_STORAGE_KEY, ''));
+            const currentKey = normalizeApiKey(storageGet(API_KEY_STORAGE_KEY, ''));
+            const creds = promptCredentials(currentProvider, currentKey);
+            if (!creds) return;
 
-            revCache.clear();
+            cachedSettings = creds;
+            promptDismissed = false;
+            fetchGen++;
+            clearAllCache();
             pending.clear();
+            consecutiveErrors = 0;
             lastFetchErrorAt = 0;
-            document.querySelectorAll('.revenue-overlay').forEach((el) => { el.textContent = '--'; });
+
+            const overlays = document.querySelectorAll('.revenue-overlay');
+            for (let i = 0; i < overlays.length; i++) overlays[i].textContent = '--';
             updateRevenueOverlays();
         });
     }
 
-    function revenueApiRequest(universeIds) {
-        const settings = getProviderSettings();
-        if (!settings) {
-            throw new Error('Revenue provider URL and API key are required');
-        }
-
-        // The key travels in the x-api-key header, never the URL: keys in
-        // URLs leak into history/logs and the provider rejects them.
-        const url = new URL(settings.providerUrl);
-        url.searchParams.set("universeIds", universeIds.join(','));
-        return { url: url.toString(), apiKey: settings.apiKey };
+    function buildApiRequest(universeIds, settings) {
+        // normalizeProviderUrl strips search/hash; universeIds are strictly numeric.
+        return {
+            url: settings.providerUrl + '?universeIds=' + universeIds.join(','),
+            apiKey: settings.apiKey,
+        };
     }
 
     /*
@@ -155,16 +183,13 @@
      */
 
     // ===========================
-    // 1. Inject Custom CSS
+    // 2. Inject Custom CSS
     // ===========================
-    const style = document.createElement('style');
-    style.innerHTML = `
-    /* Ensure thumbnail container is positioned relative (also set by Ranks.js) */
+
+    const CSS = `
     .game-card-thumb-container {
         position: relative !important;
     }
-
-    /* Revenue overlay - same badge style as the rank overlay, bottom-left corner */
     .revenue-overlay {
         position: absolute;
         bottom: 5px;
@@ -177,19 +202,16 @@
         z-index: 10;
         font-size: 14px;
         box-shadow: 0 0 2px rgba(0,0,0,0.5);
-        pointer-events: none; /* let clicks pass through to the game */
+        pointer-events: none;
         white-space: nowrap;
+        contain: layout style;
     }
-
-    /* Game page: Roblox stretches every direct child div of the carousel to all
-       four edges with an ID selector, so restate the corner offsets */
     #game-details-carousel-container > .revenue-overlay {
         top: auto;
         right: auto;
         bottom: 5px;
         left: 5px;
     }
-
     .revenue-control-bar {
         margin: 10px 0;
         padding-left: 10px;
@@ -199,7 +221,6 @@
         width: 100%;
         box-sizing: border-box;
     }
-
     .revenue-refresh-button {
         padding: 7px 12px;
         border: 1px solid #777;
@@ -211,44 +232,47 @@
         line-height: 1.2;
         cursor: pointer;
     }
-
     .revenue-refresh-button:hover:not(:disabled) {
         background: #24272d;
         border-color: #999;
     }
-
     .revenue-refresh-button:disabled {
         cursor: default;
         opacity: 0.65;
+    }`;
+
+    let styleEl = null;
+    function ensureCss() {
+        const root = document.head || document.documentElement;
+        if (!root) return;
+        if (styleEl && styleEl.isConnected) {
+            if (document.head && styleEl.parentNode !== document.head) {
+                document.head.appendChild(styleEl);
+            }
+            return;
+        }
+        styleEl = document.createElement('style');
+        styleEl.textContent = CSS;
+        root.appendChild(styleEl);
     }
 
-    `;
-    document.head.appendChild(style);
-    console.log("Revenue CSS injected.");
+    // ===========================
+    // 3. Networking (GM_xmlhttpRequest + parallel pool + transient retry)
+    // ===========================
 
-    // ===========================
-    // 2. Networking (must use GM_xmlhttpRequest - see note below)
-    // ===========================
-    // The revenue provider is NOT in Roblox's CSP `connect-src` allowlist, so a normal
-    // page-context fetch/XHR is blocked by the browser. GM_xmlhttpRequest is performed
-    // by the userscript manager (extension), which is exempt from the page's CSP - so
-    // this ONLY works when the script runs as a real Tampermonkey/Violentmonkey
-    // userscript (with @grant GM_xmlhttpRequest + @connect *), NOT via
-    // a page-context injector. If GM is absent we bail loudly instead of spamming CSP
-    // errors with a doomed fetch fallback.
     const GM_REQUEST = (typeof GM_xmlhttpRequest !== 'undefined') ? GM_xmlhttpRequest
-                     : (typeof GM !== 'undefined' && GM && GM.xmlHttpRequest) ? GM.xmlHttpRequest
-                     : null;
+        : (typeof GM !== 'undefined' && GM && GM.xmlHttpRequest) ? GM.xmlHttpRequest
+        : null;
 
     let warnedNoGM = false;
     function warnNoGM() {
         if (warnedNoGM) return;
         warnedNoGM = true;
         console.warn(
-            "[Revenue] GM_xmlhttpRequest is unavailable, so requests to the configured revenue provider are " +
-            "blocked by Roblox's Content Security Policy. Install this file as a Tampermonkey/" +
-            "Violentmonkey userscript (keep the ==UserScript== header with `@grant GM_xmlhttpRequest` " +
-            "and `@connect *`) - it cannot work when injected into the page context."
+            '[Revenue] GM_xmlhttpRequest is unavailable, so requests to the configured revenue provider are ' +
+            'blocked by Roblox\'s Content Security Policy. Install this file as a Tampermonkey/' +
+            'Violentmonkey userscript (keep the ==UserScript== header with `@grant GM_xmlhttpRequest` ' +
+            'and `@connect *`) - it cannot work when injected into the page context.'
         );
     }
 
@@ -264,7 +288,10 @@
                 timeout: 20000,
                 onload: (res) => {
                     if (res.status < 200 || res.status >= 300) {
-                        reject(new Error('HTTP ' + res.status + ': ' + res.responseText));
+                        const err = new Error('HTTP ' + res.status + ': ' + res.responseText);
+                        err.isHttpError = true;
+                        err.status = res.status;
+                        reject(err);
                         return;
                     }
                     try { resolve(JSON.parse(res.responseText)); }
@@ -272,6 +299,7 @@
                 },
                 onerror: reject,
                 ontimeout: () => reject(new Error('timeout')),
+                onabort: () => reject(new Error('abort')),
             });
         });
     }
@@ -282,11 +310,12 @@
             headers: { 'Accept': 'application/json', 'x-api-key': request.apiKey },
             credentials: 'omit',
         });
-
         if (!res.ok) {
-            throw new Error('HTTP ' + res.status + ': ' + await res.text());
+            const err = new Error('HTTP ' + res.status + ': ' + await res.text());
+            err.isHttpError = true;
+            err.status = res.status;
+            throw err;
         }
-
         return res.json();
     }
 
@@ -296,6 +325,7 @@
             try {
                 return await gmGet(request);
             } catch (err) {
+                if (err && err.isHttpError) throw err;
                 gmError = err;
                 console.warn('[Revenue] GM request failed, trying fetch fallback:', err);
             }
@@ -313,223 +343,360 @@
         }
     }
 
-    // Concurrency limiter so batch (and any split) requests don't all fire at once.
-    let active = 0;
-    const queue = [];
+    function isRetryableError(err) {
+        if (!err) return false;
+        if (err.isHttpError) {
+            return err.status >= 500 || err.status === 429;
+        }
+        return true;
+    }
+
+    let activeRequests = 0;
+    const requestQueue = [];
     function pump() {
-        while (active < MAX_CONCURRENT && queue.length) {
-            const { taskFn, resolve, reject } = queue.shift();
-            active++;
-            Promise.resolve().then(taskFn).then(resolve, reject)
-                .finally(() => { active--; pump(); });
+        while (activeRequests < MAX_CONCURRENT && requestQueue.length) {
+            const job = requestQueue.shift();
+            activeRequests++;
+            Promise.resolve().then(job.taskFn).then(job.resolve, job.reject)
+                .finally(() => { activeRequests--; pump(); });
         }
     }
     function limited(taskFn) {
         return new Promise((resolve, reject) => {
-            queue.push({ taskFn, resolve, reject });
+            requestQueue.push({ taskFn, resolve, reject });
             pump();
         });
     }
 
     // ===========================
-    // 3. Revenue fetching + caching
+    // 4. Provider-Namespaced Shared Cache (primitive Maps + bounded localStorage)
     // ===========================
-    // The configured provider serves an hourly cached revenue snapshot for games on
-    // Roblox's top-earning chart. IDs outside the cached snapshot do not show a badge.
-    const revCache = new Map(); // universeId -> number|null (resolved value)
-    const pending = new Map();  // universeId -> in-flight Promise
-    let updateScheduled = false;
-    let attachObserver = null;
+
+    // Separate primitive Maps avoid per-entry wrapper objects in RAM; kept uncapped
+    // for the active page session so large charts (>600 tiles) never evict visible games.
+    const revDisplay = new Map(); // universeId -> string (e.g. "$1.2M USD" or "")
+    const revTime = new Map();    // universeId -> timestamp ms
+    const pending = new Map();    // universeId -> in-flight chunk Promise
+    let fetchGen = 0;
     let lastFetchErrorAt = 0;
+    let consecutiveErrors = 0;
 
-    function scheduleUpdateRevenueOverlays() {
-        if (updateScheduled) return;
-        updateScheduled = true;
-        requestAnimationFrame(() => {
-            updateScheduled = false;
-            updateRevenueOverlays();
-        });
-    }
-    function isRevenueUiNode(node) {
-        if (!node || node.nodeType !== 1) return false;
-        return !!(
-            node.matches &&
-            (node.matches('.revenue-overlay') ||
-             node.closest('.revenue-overlay'))
-        );
-    }
-    function isRevenueUiMutation(mutation) {
-        const target = mutation.target && mutation.target.nodeType === 1
-            ? mutation.target
-            : mutation.target && mutation.target.parentElement;
-        if (target && isRevenueUiNode(target)) return true;
-
-        const changedNodes = Array.from(mutation.addedNodes).concat(Array.from(mutation.removedNodes));
-        return changedNodes.length > 0 && changedNodes.every(isRevenueUiNode);
-    }
-    function readSession(universeId) {
-        try {
-            const raw = sessionStorage.getItem(SS_PREFIX + universeId);
-            if (!raw) return undefined;
-            const obj = JSON.parse(raw);
-            if (!obj || (Date.now() - obj.t) > SS_TTL_MS) return undefined;
-            return obj.v; // may be null (known "no revenue")
-        } catch (e) { return undefined; }
-    }
-    function writeSession(universeId, value) {
-        try {
-            sessionStorage.setItem(SS_PREFIX + universeId, JSON.stringify({ v: value, t: Date.now() }));
-        } catch (e) { /* storage full / blocked - ignore */ }
+    function getCacheKey() {
+        const s = readSavedSettings();
+        return LS_CACHE_PREFIX + (s ? s.providerUrl : 'default');
     }
 
-    function removeSession(universeId) {
+    function formatDisplay(v) {
+        if (typeof v !== 'number' || !isFinite(v)) return '';
+        const abs = Math.abs(v);
+        let s;
+        if (abs >= 999950000)  s = (v / 1e9).toFixed(1) + 'B';
+        else if (abs >= 999950) s = (v / 1e6).toFixed(1) + 'M';
+        else if (abs >= 999.5)  s = (v / 1e3).toFixed(1) + 'K';
+        else                    s = Math.round(v).toString();
+        return '$' + s + ' USD';
+    }
+
+    function setMemEntry(id, numOrNull, ts) {
+        revDisplay.delete(id);
+        revTime.delete(id);
+        revDisplay.set(id, formatDisplay(numOrNull));
+        revTime.set(id, ts);
+    }
+
+    function mergeCacheJson(raw) {
+        if (!raw) return false;
+        let obj;
+        try { obj = JSON.parse(raw); } catch (e) { return false; }
+        if (!obj || typeof obj !== 'object') return false;
+        const now = Date.now();
+        let changed = false;
+        for (const id in obj) {
+            const entry = obj[id];
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const ts = entry[1];
+            if (typeof ts !== 'number' || !isFinite(ts) || (now - ts) > CACHE_STALE_MS) continue;
+            const prevTs = revTime.get(id);
+            if (prevTs === undefined || ts > prevTs) {
+                setMemEntry(id, entry[0], ts);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    function loadCache() {
         try {
-            sessionStorage.removeItem(SS_PREFIX + universeId);
-        } catch (e) { /* ignore */ }
+            mergeCacheJson(localStorage.getItem(getCacheKey()));
+        } catch (e) { /* storage blocked */ }
+    }
+
+    function flushBatchToStorage(updates, deletions, cacheKey) {
+        const key = cacheKey || getCacheKey();
+        try {
+            let store = {};
+            const raw = localStorage.getItem(key);
+            if (raw) {
+                try {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object') store = parsed;
+                } catch (e) { /* reset corrupt cache */ }
+            }
+
+            const now = Date.now();
+            if (deletions) {
+                for (let i = 0; i < deletions.length; i++) {
+                    delete store[deletions[i]];
+                }
+            }
+            if (updates) {
+                for (let i = 0; i < updates.length; i += 3) {
+                    store[updates[i]] = [updates[i + 1], updates[i + 2]];
+                }
+            }
+
+            // Prune expired and enforce localStorage max entry cap (oldest first)
+            const keys = [];
+            for (const id in store) {
+                const entry = store[id];
+                if (!Array.isArray(entry) || typeof entry[1] !== 'number' || (now - entry[1]) > CACHE_STALE_MS) {
+                    delete store[id];
+                } else {
+                    keys.push(id);
+                }
+            }
+            if (keys.length > CACHE_MAX_STORAGE_ENTRIES) {
+                keys.sort((a, b) => store[a][1] - store[b][1]);
+                const excess = keys.length - CACHE_MAX_STORAGE_ENTRIES;
+                for (let i = 0; i < excess; i++) delete store[keys[i]];
+            }
+
+            localStorage.setItem(key, JSON.stringify(store));
+        } catch (e) { /* quota / blocked - ignore */ }
+    }
+
+    function clearAllCache() {
+        revDisplay.clear();
+        revTime.clear();
+        try { localStorage.removeItem(getCacheKey()); } catch (e) { /* ignore */ }
     }
 
     function revenueOf(entry) {
-        return (entry && typeof entry.revenue === 'number') ? entry.revenue : null;
+        return (entry && typeof entry.revenue === 'number' && isFinite(entry.revenue)) ? entry.revenue : null;
     }
 
-    function store(id, value) {
-        revCache.set(id, value);
-        writeSession(id, value);
-    }
+    // Resolve one chunk with generation guard, cooldown check inside limiter, and 1 transient retry.
+    async function resolveStatsRange(uniqueIds, settings, gen, cacheKey) {
+        if (!uniqueIds.length) return;
 
-    // Resolve a chunk of IDs into revCache. The provider returns universeId on
-    // each row, so map by ID instead of relying on response order or row count.
-    async function resolveStatsRange(ids) {
-        if (ids.length === 0) return;
+        const data = await limited(async () => {
+            if (gen !== fetchGen) return null;
+            if (Date.now() - lastFetchErrorAt < ERROR_COOLDOWN_MS) {
+                throw new Error('recent fetch failure');
+            }
+            const req = buildApiRequest(uniqueIds, settings);
+            try {
+                const res = await apiGet(req);
+                consecutiveErrors = 0;
+                lastFetchErrorAt = 0;
+                return res;
+            } catch (err) {
+                if (gen === fetchGen && isRetryableError(err)) {
+                    await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+                    if (gen !== fetchGen) return null;
+                    if (Date.now() - lastFetchErrorAt < ERROR_COOLDOWN_MS) throw err;
+                    try {
+                        const retryRes = await apiGet(req);
+                        consecutiveErrors = 0;
+                        lastFetchErrorAt = 0;
+                        return retryRes;
+                    } catch (retryErr) {
+                        err = retryErr;
+                    }
+                }
+                consecutiveErrors++;
+                const isAuthError = !!(err && err.isHttpError && (err.status === 401 || err.status === 403));
+                if (isAuthError || consecutiveErrors >= 2) {
+                    lastFetchErrorAt = Date.now();
+                }
+                throw err;
+            }
+        });
 
-        const uniqueIds = Array.from(new Set(ids));
-        const data = await limited(() => apiGet(revenueApiRequest(uniqueIds)));
+        // Stale response after refresh or provider change: discard without mutating cache.
+        if (gen !== fetchGen || data === null) return;
 
         if (!data || data.ok !== true || !Array.isArray(data.data)) {
             throw new Error('bad stats response');
         }
 
+        const now = Date.now();
         const unresolved = new Set(uniqueIds);
+        const batchWrites = []; // flat stride-3 [id, val, ts, ...]
 
-        data.data.forEach((entry) => {
+        const rows = data.data;
+        for (let i = 0; i < rows.length; i++) {
+            const entry = rows[i];
             const id = entry && String(entry.universeId || '');
-            if (!unresolved.has(id)) return;
-
-            store(id, revenueOf(entry));
+            if (!unresolved.has(id)) continue;
+            const val = revenueOf(entry);
+            setMemEntry(id, val, now);
+            batchWrites.push(id, val, now);
             unresolved.delete(id);
-        });
+        }
 
         if (Array.isArray(data.missingUniverseIds)) {
-            data.missingUniverseIds.forEach((id) => {
-                id = String(id || '');
-                if (!unresolved.has(id)) return;
-
-                store(id, null);
+            const missing = data.missingUniverseIds;
+            for (let i = 0; i < missing.length; i++) {
+                const id = String(missing[i] || '');
+                if (!unresolved.has(id)) continue;
+                setMemEntry(id, null, now);
+                batchWrites.push(id, null, now);
                 unresolved.delete(id);
-            });
-        }
-
-        unresolved.forEach((id) => store(id, null));
-    }
-
-    // Make sure revenue is known (cache/session/network) for every id in the list.
-    // Resolves to true if a network fetch actually happened. `onChunk` fires after
-    // each batch of CHUNK completes, so the UI can fill in 10 at a time, in order.
-    function ensureRevenue(idList, onChunk) {
-        if (!GM_REQUEST) warnNoGM();
-        if (Date.now() - lastFetchErrorAt < 30000) {
-            return Promise.reject(new Error('recent fetch failure'));
-        }
-
-        const need = [];
-        for (const id of idList) {
-            if (revCache.has(id) || pending.has(id)) continue;
-            const ss = readSession(id);
-            if (ss !== undefined) { revCache.set(id, ss); continue; }
-            need.push(id); // keep card order (top earning first)
-        }
-        if (!need.length) return Promise.resolve(false);
-
-        const chunks = [];
-        for (let i = 0; i < need.length; i += CHUNK) {
-            chunks.push(need.slice(i, i + CHUNK));
-        }
-
-        const run = (async () => {
-            for (const chunk of chunks) {
-                try { await resolveStatsRange(chunk); }
-                catch (e) {
-                    console.error('[Revenue] fetch failed:', e);
-                    lastFetchErrorAt = Date.now();
-                    throw e;
-                }
-                if (onChunk) onChunk(); // paint this batch before fetching the next
             }
-            return true;
-        })();
+        }
 
-        need.forEach(id => pending.set(id, run));
-        run.catch(() => {}).then(() => need.forEach(id => pending.delete(id)));
-        return run;
-    }
-
-    function formatRevenue(v) {
-        if (v == null || isNaN(v)) return null;
-        const abs = Math.abs(v);
-        let s;
-        if (abs >= 1e9)      s = (v / 1e9).toFixed(1) + 'B';
-        else if (abs >= 1e6) s = (v / 1e6).toFixed(1) + 'M';
-        else if (abs >= 1e3) s = (v / 1e3).toFixed(1) + 'K';
-        else                 s = Math.round(v).toString();
-        return '$' + s;
-    }
-
-    // ===========================
-    // 4. DOM: add/update revenue badge on each thumbnail
-    // ===========================
-    function paint(pairs) {
-        // pairs: array of { revElem, id }. Writes from cache; leaves "..." if unknown.
-        pairs.forEach(({ revElem, id }) => {
-            if (revElem.dataset.universeId !== id) return; // tile reused meanwhile
-            if (!revCache.has(id)) return;
-            const f = formatRevenue(revCache.get(id));
-            if (f) {
-                revElem.style.display = '';
-                revElem.textContent = f + ' USD';
-            } else {
-                revElem.textContent = '';
-                revElem.style.display = 'none';
-            }
+        unresolved.forEach((id) => {
+            setMemEntry(id, null, now);
+            batchWrites.push(id, null, now);
         });
+
+        flushBatchToStorage(batchWrites, null, cacheKey);
     }
 
-    function isChartsPage() {
-        return window.location.href.includes('/charts');
+    function markChunkError(chunkIds) {
+        const idSet = new Set(chunkIds);
+        const overlays = document.querySelectorAll('.revenue-overlay');
+        for (let i = 0; i < overlays.length; i++) {
+            const el = overlays[i];
+            const id = el.dataset.universeId;
+            if (id && idSet.has(id) && !revDisplay.has(id)) {
+                setBadge(el, 'error', false);
+            }
+        }
+    }
+
+    // Fetch all missing or stale IDs in parallel chunks. Per-chunk settlement guarantees
+    // one failed chunk never breaks or falsely errors sibling in-flight chunks.
+    function ensureRevenue(idList, allowPrompt) {
+        if (!GM_REQUEST) warnNoGM();
+
+        const now = Date.now();
+        const need = [];
+        const seen = new Set();
+        const inFlight = new Set();
+
+        for (let i = 0; i < idList.length; i++) {
+            const id = idList[i];
+            if (seen.has(id)) continue;
+            seen.add(id);
+
+            const inflightPromise = pending.get(id);
+            if (inflightPromise) {
+                inFlight.add(inflightPromise);
+                continue;
+            }
+
+            const ts = revTime.get(id);
+            if (ts !== undefined && (now - ts) <= CACHE_FRESH_MS) {
+                continue;
+            }
+            need.push(id);
+        }
+
+        if (!need.length) {
+            return inFlight.size ? Promise.allSettled(Array.from(inFlight)).then(() => false) : Promise.resolve(false);
+        }
+
+        if (Date.now() - lastFetchErrorAt < ERROR_COOLDOWN_MS) {
+            markChunkError(need);
+            return inFlight.size ? Promise.allSettled(Array.from(inFlight)).then(() => false) : Promise.resolve(false);
+        }
+
+        // Resolve credentials ONCE before queuing chunks (prevents multi-chunk prompt storm).
+        const settings = getProviderSettings(allowPrompt);
+        if (!settings) {
+            markChunkError(need);
+            return inFlight.size ? Promise.allSettled(Array.from(inFlight)).then(() => false) : Promise.resolve(false);
+        }
+
+        const gen = fetchGen;
+        const cacheKey = LS_CACHE_PREFIX + settings.providerUrl;
+        const promises = Array.from(inFlight);
+
+        for (let i = 0; i < need.length; i += CHUNK) {
+            const chunk = need.slice(i, i + CHUNK);
+            const p = resolveStatsRange(chunk, settings, gen, cacheKey)
+                .then(() => {
+                    for (let j = 0; j < chunk.length; j++) {
+                        if (pending.get(chunk[j]) === p) pending.delete(chunk[j]);
+                    }
+                    if (gen === fetchGen) schedulePaintOnly();
+                })
+                .catch((e) => {
+                    for (let j = 0; j < chunk.length; j++) {
+                        if (pending.get(chunk[j]) === p) pending.delete(chunk[j]);
+                    }
+                    console.error('[Revenue] fetch failed:', e);
+                    if (gen === fetchGen) markChunkError(chunk);
+                });
+
+            for (let j = 0; j < chunk.length; j++) pending.set(chunk[j], p);
+            promises.push(p);
+        }
+
+        return Promise.allSettled(promises).then(() => true);
+    }
+
+    // ===========================
+    // 5. DOM: Fast Diff-Only Badge Rendering
+    // ===========================
+
+    function setBadge(revElem, text, hidden) {
+        if (revElem.textContent !== text) revElem.textContent = text;
+        const targetDisplay = hidden ? 'none' : '';
+        if (revElem.style.display !== targetDisplay) revElem.style.display = targetDisplay;
     }
 
     function isGamePage() {
-        return /^\/games\/\d+/.test(window.location.pathname);
+        return GAME_PATH_RE.test(window.location.pathname);
     }
 
-    // Roblox is A/B testing a server-driven UI (SDUI) charts page, so support
-    // it alongside the classic layout. Each layout knows how to find its grid,
-    // the tiles in it, each tile's universe ID and thumbnail container, and
-    // where the control bar goes.
+    function isChartsPage() {
+        return CHARTS_PATH_RE.test(window.location.pathname);
+    }
+
+    function directTilesByTestId(grid, testId) {
+        const children = grid.children;
+        const out = [];
+        for (let i = 0; i < children.length; i++) {
+            const c = children[i];
+            if (c.getAttribute('data-testid') === testId) out.push(c);
+        }
+        return out;
+    }
+
     const LAYOUTS = [
         {
             name: 'classic',
             grid: () => document.querySelector('div[data-testid="game-grid"]'),
             tiles: (grid) => grid.querySelectorAll('div[data-testid="game-tile"]'),
             universeId: (tile) => {
-                const gameLink = tile.querySelector('a.game-card-link');
-                return gameLink ? gameLink.id : null; // <a> id is the universeId
+                const a = tile.querySelector('a.game-card-link');
+                return (a && NUMERIC_ID_RE.test(a.id)) ? a.id : null;
             },
             thumb: (tile) => tile.querySelector('.game-card-thumb-container'),
-            insertControls: (bar) => {
+            insertControls: (bar, grid) => {
                 const heading = document.querySelector('h1');
                 if (heading && heading.parentNode) {
                     heading.parentNode.insertBefore(bar, heading.nextSibling);
+                    return true;
                 }
+                if (grid && grid.parentNode) {
+                    grid.parentNode.insertBefore(bar, grid);
+                    return true;
+                }
+                return false;
             },
         },
         {
@@ -538,123 +705,188 @@
                 const item = document.querySelector('.charts-sdui-page [data-testid="collection-grid-item"]');
                 return item ? item.parentElement : null;
             },
-            tiles: (grid) => grid.querySelectorAll(':scope > [data-testid="collection-grid-item"]'),
+            tiles: (grid) => directTilesByTestId(grid, 'collection-grid-item'),
             universeId: (tile) => {
-                const gameLink = tile.querySelector('a.sdui-game-tile-primary[href]');
-                if (!gameLink) return null;
-                try { return new URL(gameLink.href).searchParams.get('universeId'); }
-                catch (e) { return null; }
+                const a = tile.querySelector('a.sdui-game-tile-primary[href]');
+                if (!a) return null;
+                const m = UNIVERSE_ID_RE.exec(a.href);
+                return m ? m[1] : null;
             },
             thumb: (tile) => tile.querySelector('[data-testid="sdui-tile-image-container"]'),
             insertControls: (bar, grid) => {
+                if (!grid || !grid.parentNode) return false;
                 grid.parentNode.insertBefore(bar, grid);
+                return true;
             },
         },
     ];
 
+    let activeLayout = null;
+    let activeGrid = null;
+    let activeControlBar = null;
+    let activeCarousel = null;
+    let gridObserver = null;
+    let carouselObserver = null;
+    let pageObserver = null;
+    let attachRaf = 0;
+    let updateRaf = 0;
+    let paintRaf = 0;
+    let prefetchedGameId = null;
+
     function findChart() {
-        if (!isChartsPage()) return null;
-        for (const layout of LAYOUTS) {
+        if (isGamePage() || !isChartsPage()) return null;
+        if (activeGrid && activeLayout && activeGrid.isConnected) {
+            return { layout: activeLayout, grid: activeGrid };
+        }
+        for (let i = 0; i < LAYOUTS.length; i++) {
+            const layout = LAYOUTS[i];
             const grid = layout.grid();
             if (grid) return { layout, grid };
         }
         return null;
     }
 
-    // Every chart tile with a universe ID, in rank order.
-    function chartTiles() {
-        const chart = findChart();
-        if (!chart) return [];
-
-        const tiles = [];
-        chart.layout.tiles(chart.grid).forEach((tile) => {
-            const universeId = chart.layout.universeId(tile);
-            if (universeId) tiles.push({ universeId, thumb: chart.layout.thumb(tile) });
-        });
-        return tiles;
-    }
-
-    // Game page: the universeId lives on the server-rendered metadata element, and
-    // the badge goes on the thumbnail carousel.
     function gamePageTarget() {
         if (!isGamePage()) return null;
         const meta = document.getElementById('game-detail-meta-data');
-        const universeId = meta ? meta.dataset.universeId : null;
+        const universeId = meta && NUMERIC_ID_RE.test(meta.dataset.universeId || '') ? meta.dataset.universeId : null;
         const container = document.getElementById('game-details-carousel-container');
         if (!universeId || !container) return null;
         return { universeId, container };
     }
 
+    function findRevenueOverlay(container) {
+        const children = container.children;
+        for (let i = children.length - 1; i >= 0; i--) {
+            if (children[i].classList.contains('revenue-overlay')) return children[i];
+        }
+        return null;
+    }
+
     function ensureOverlay(container, universeId) {
-        let revElem = container.querySelector('.revenue-overlay');
+        let revElem = findRevenueOverlay(container);
         if (!revElem) {
             revElem = document.createElement('div');
             revElem.className = 'revenue-overlay';
             container.appendChild(revElem);
         }
 
-        // Tiles get recycled as you scroll; reset only when the game changes.
         if (revElem.dataset.universeId !== universeId) {
             revElem.dataset.universeId = universeId;
-            revElem.style.display = '';
-            revElem.textContent = '--';
+            if (!revDisplay.has(universeId)) {
+                setBadge(revElem, '--', false);
+            }
         }
-
-        // Hydrate from sessionStorage cache (no network) so reloads show values.
-        if (!revCache.has(universeId)) {
-            const ss = readSession(universeId);
-            if (ss !== undefined) revCache.set(universeId, ss);
-        }
-
         return revElem;
     }
 
-    function updateRevenueOverlays() {
-        const pairs = [];
+    function paintOne(revElem, id) {
+        if (revElem.dataset.universeId !== id) return;
+        const formatted = revDisplay.get(id);
+        if (formatted === undefined) return;
+        if (formatted) {
+            setBadge(revElem, formatted, false);
+        } else {
+            setBadge(revElem, '', true);
+        }
+    }
 
-        chartTiles().forEach(({ universeId, thumb }) => {
-            if (!thumb) return;
-            pairs.push({ revElem: ensureOverlay(thumb, universeId), id: universeId });
+    // Single rAF-coalesced repaint pass after chunks finish — avoids stacking
+    // per-scan closure arrays holding DOM references while requests are in flight.
+    function paintVisibleFromCache() {
+        const chart = findChart();
+        if (chart) {
+            const tiles = chart.layout.tiles(chart.grid);
+            for (let i = 0; i < tiles.length; i++) {
+                const tile = tiles[i];
+                const id = chart.layout.universeId(tile);
+                if (!id || !revDisplay.has(id)) continue;
+                const thumb = chart.layout.thumb(tile);
+                if (!thumb) continue;
+                const revElem = findRevenueOverlay(thumb);
+                if (revElem) paintOne(revElem, id);
+            }
+        }
+
+        const game = gamePageTarget();
+        if (game && revDisplay.has(game.universeId)) {
+            const revElem = findRevenueOverlay(game.container);
+            if (revElem) paintOne(revElem, game.universeId);
+        }
+    }
+
+    function schedulePaintOnly() {
+        if (paintRaf) return;
+        paintRaf = requestAnimationFrame(() => {
+            paintRaf = 0;
+            paintVisibleFromCache();
         });
+    }
+
+    function updateRevenueOverlays() {
+        const now = Date.now();
+        let needIds = null;
+
+        function processTarget(container, id) {
+            const revElem = ensureOverlay(container, id);
+            if (revDisplay.has(id)) {
+                paintOne(revElem, id);
+                const ts = revTime.get(id);
+                if (ts !== undefined && (now - ts) <= CACHE_FRESH_MS) return; // fresh hit
+            } else {
+                setBadge(revElem, '...', false);
+            }
+            if (!needIds) needIds = [];
+            needIds.push(id);
+        }
 
         const game = gamePageTarget();
         if (game) {
-            pairs.push({ revElem: ensureOverlay(game.container, game.universeId), id: game.universeId });
+            processTarget(game.container, game.universeId);
+        } else {
+            const chart = findChart();
+            if (chart) {
+                const tiles = chart.layout.tiles(chart.grid);
+                for (let i = 0; i < tiles.length; i++) {
+                    const tile = tiles[i];
+                    const id = chart.layout.universeId(tile);
+                    if (!id) continue;
+                    const thumb = chart.layout.thumb(tile);
+                    if (!thumb) continue;
+                    processTarget(thumb, id);
+                }
+            }
         }
 
-        if (!pairs.length) return Promise.resolve(false);
-        const ids = pairs.map(({ id }) => id);
+        if (!needIds) return Promise.resolve(false);
 
-        paint(pairs); // show anything cached right away
+        const allowPrompt = document.readyState !== 'loading';
+        if (!allowPrompt && !readSavedSettings()) {
+            document.addEventListener('DOMContentLoaded', () => { scheduleUpdateRevenueOverlays(); }, { once: true });
+            return Promise.resolve(false);
+        }
 
-        if (!GM_REQUEST) warnNoGM();
+        return ensureRevenue(needIds, allowPrompt);
+    }
 
-        // Show a loading state on the ones we still need.
-        let anyNeed = false;
-        pairs.forEach(({ revElem, id }) => {
-            if (revElem.dataset.universeId === id && !revCache.has(id)) {
-                revElem.style.display = '';
-                revElem.textContent = '...';
-                anyNeed = true;
-            }
+    function scheduleUpdateRevenueOverlays() {
+        if (updateRaf) return;
+        updateRaf = requestAnimationFrame(() => {
+            updateRaf = 0;
+            updateRevenueOverlays();
         });
-        if (!anyNeed) return Promise.resolve(false);
-
-        // Paint after every batch so cards fill in as requests complete.
-        return ensureRevenue(ids, () => paint(pairs))
-            .then(() => { paint(pairs); })
-            .catch((e) => {
-                console.error('[Revenue] request failed:', e);
-                pairs.forEach(({ revElem, id }) => {
-                    if (revElem.dataset.universeId === id && !revCache.has(id)) {
-                        revElem.textContent = 'error';
-                    }
-                });
-            });
     }
 
     function visibleUniverseIds() {
-        return Array.from(new Set(chartTiles().map(({ universeId }) => universeId)));
+        const chart = findChart();
+        if (!chart) return [];
+        const tiles = chart.layout.tiles(chart.grid);
+        const set = new Set();
+        for (let i = 0; i < tiles.length; i++) {
+            const id = chart.layout.universeId(tiles[i]);
+            if (id) set.add(id);
+        }
+        return Array.from(set);
     }
 
     async function refreshVisibleRevenue(button) {
@@ -665,20 +897,26 @@
         button.textContent = 'Refreshing...';
 
         const ids = visibleUniverseIds();
+        const idSet = new Set(ids);
+        fetchGen++;
+        promptDismissed = false;
+        consecutiveErrors = 0;
         lastFetchErrorAt = 0;
         pending.clear();
 
-        ids.forEach((id) => {
-            revCache.delete(id);
-            removeSession(id);
-        });
+        for (let i = 0; i < ids.length; i++) {
+            revDisplay.delete(ids[i]);
+            revTime.delete(ids[i]);
+        }
+        flushBatchToStorage(null, ids, getCacheKey());
 
-        document.querySelectorAll('.revenue-overlay').forEach((el) => {
-            if (!el.dataset.universeId || ids.includes(el.dataset.universeId)) {
-                el.style.display = '';
-                el.textContent = '...';
+        const overlays = document.querySelectorAll('.revenue-overlay');
+        for (let i = 0; i < overlays.length; i++) {
+            const el = overlays[i];
+            if (!el.dataset.universeId || idSet.has(el.dataset.universeId)) {
+                setBadge(el, '...', false);
             }
-        });
+        }
 
         try {
             await updateRevenueOverlays();
@@ -689,8 +927,12 @@
         }
     }
 
-    function createControlBar(chart) {
-        if (document.querySelector('.revenue-control-bar')) return;
+    function ensureControlBar(chart) {
+        const existing = document.querySelector('.revenue-control-bar');
+        if (existing && existing.isConnected) {
+            activeControlBar = existing;
+            return true;
+        }
 
         const bar = document.createElement('div');
         bar.className = 'revenue-control-bar';
@@ -705,83 +947,243 @@
         const searchBar = document.querySelector('.roblox-top-earning-search-container');
         if (searchBar && searchBar.parentNode) {
             searchBar.parentNode.insertBefore(bar, searchBar.nextSibling);
-            return;
+            activeControlBar = bar;
+            return true;
         }
 
-        chart.layout.insertControls(bar, chart.grid);
+        if (chart.layout.insertControls(bar, chart.grid)) {
+            activeControlBar = bar;
+            return true;
+        }
+        return false;
     }
 
     // ===========================
-    // 5. Main Logic (mirrors Ranks.js)
+    // 6. Zero-Allocation Mutation Filtering & Lifecycle
     // ===========================
+
+    function isIgnoredAddedNode(node) {
+        if (!node || node.nodeType !== 1) return true;
+        const tag = node.tagName ? node.tagName.toUpperCase() : '';
+        if (tag === 'IMG' || tag === 'SVG') return true;
+        const cl = node.classList;
+        return !!(cl && (cl.contains('revenue-overlay') || cl.contains('rank-overlay')));
+    }
+
+    function isIgnoredRemovedNode(node) {
+        if (!node || node.nodeType !== 1) return true;
+        const tag = node.tagName ? node.tagName.toUpperCase() : '';
+        if (tag === 'IMG' || tag === 'SVG') return true;
+        const cl = node.classList;
+        // Do NOT ignore removed .revenue-overlay so external badge removal triggers self-repair.
+        return !!(cl && cl.contains('rank-overlay'));
+    }
+
+    function isRelevantMutation(mutation) {
+        if (mutation.type === 'attributes') return true;
+        if (mutation.type !== 'childList') return false;
+
+        const target = mutation.target;
+        if (target && target.nodeType === 1) {
+            const cl = target.classList;
+            if (cl && (cl.contains('revenue-overlay') || cl.contains('rank-overlay'))) return false;
+        }
+
+        const added = mutation.addedNodes;
+        for (let i = 0; i < added.length; i++) {
+            if (!isIgnoredAddedNode(added[i])) return true;
+        }
+        const removed = mutation.removedNodes;
+        for (let i = 0; i < removed.length; i++) {
+            if (!isIgnoredRemovedNode(removed[i])) return true;
+        }
+        return false;
+    }
+
+    function disconnectActive() {
+        if (updateRaf) { cancelAnimationFrame(updateRaf); updateRaf = 0; }
+        if (paintRaf) { cancelAnimationFrame(paintRaf); paintRaf = 0; }
+        if (gridObserver) { gridObserver.disconnect(); gridObserver = null; }
+        if (carouselObserver) { carouselObserver.disconnect(); carouselObserver = null; }
+        activeGrid = null;
+        activeLayout = null;
+        activeControlBar = null;
+        activeCarousel = null;
+    }
+
+    function disconnectAll() {
+        if (attachRaf) { cancelAnimationFrame(attachRaf); attachRaf = 0; }
+        if (pageObserver) { pageObserver.disconnect(); pageObserver = null; }
+        disconnectActive();
+    }
+
     function observeGameGrid(gameGrid) {
-        const observer = new MutationObserver((mutations) => {
-            for (const mutation of mutations) {
-                if (mutation.type === 'childList' && !isRevenueUiMutation(mutation)) {
+        gridObserver = new MutationObserver((mutations) => {
+            for (let i = 0; i < mutations.length; i++) {
+                if (isRelevantMutation(mutations[i])) {
                     scheduleUpdateRevenueOverlays();
                     break;
                 }
             }
         });
-        observer.observe(gameGrid, { childList: true, subtree: true });
+        gridObserver.observe(gameGrid, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['href', 'id'],
+        });
     }
 
-    // React renders the carousel into this container and can drop our badge, so
-    // re-add it whenever it goes missing.
     function observeGameCarousel(container) {
-        const observer = new MutationObserver((mutations) => {
-            if (!container.querySelector('.revenue-overlay') ||
-                mutations.some((m) => m.type === 'childList' && !isRevenueUiMutation(m))) {
+        carouselObserver = new MutationObserver((mutations) => {
+            if (!findRevenueOverlay(container)) {
                 scheduleUpdateRevenueOverlays();
+                return;
+            }
+            for (let i = 0; i < mutations.length; i++) {
+                if (isRelevantMutation(mutations[i])) {
+                    scheduleUpdateRevenueOverlays();
+                    break;
+                }
             }
         });
-        observer.observe(container, { childList: true, subtree: true });
+        carouselObserver.observe(container, { childList: true, subtree: true });
     }
 
-    function stopAttachObserver() {
-        if (attachObserver) {
-            attachObserver.disconnect();
-            attachObserver = null;
+    function tryPrefetchGamePage() {
+        if (!isGamePage()) return;
+        const meta = document.getElementById('game-detail-meta-data');
+        const universeId = meta && NUMERIC_ID_RE.test(meta.dataset.universeId || '') ? meta.dataset.universeId : null;
+        if (!universeId || prefetchedGameId === universeId) return;
+
+        prefetchedGameId = universeId;
+        const ts = revTime.get(universeId);
+        if (ts !== undefined && (Date.now() - ts) <= CACHE_FRESH_MS) return;
+
+        // Prefetch only when credentials are already saved (never prompt during HTML parse).
+        if (readSavedSettings()) {
+            ensureRevenue([universeId], false);
         }
+    }
+
+    function isTargetConnected() {
+        if (isGamePage()) {
+            return !!(activeCarousel && activeCarousel.isConnected);
+        }
+        if (isChartsPage()) {
+            return !!(activeGrid && activeGrid.isConnected && activeControlBar && activeControlBar.isConnected);
+        }
+        return false;
     }
 
     function tryAttach() {
-        if (isChartsPage()) {
-            const chart = findChart();
-            const gameGrid = chart && chart.grid;
-            if (gameGrid && !gameGrid.hasAttribute('data-revenue-observed')) {
-                gameGrid.setAttribute('data-revenue-observed', 'true');
-                console.log(`Revenue: game grid found and observed (${chart.layout.name} layout).`);
-                createControlBar(chart);
+        // Check game page FIRST so slugs like /games/123/charts-tycoon never route to charts.
+        if (isGamePage()) {
+            if (activeGrid) disconnectActive();
+            if (activeCarousel && activeCarousel.isConnected) return true;
+            disconnectActive();
+            tryPrefetchGamePage();
+            const game = gamePageTarget();
+            if (game) {
+                ensureCss();
+                activeCarousel = game.container;
                 updateRevenueOverlays();
-                observeGameGrid(gameGrid);
-                stopAttachObserver();
+                observeGameCarousel(activeCarousel);
+                return true;
             }
+            return false;
+        }
+
+        if (isChartsPage()) {
+            if (activeCarousel) disconnectActive();
+            if (activeGrid && activeGrid.isConnected) {
+                if (!activeControlBar || !activeControlBar.isConnected) {
+                    ensureControlBar({ layout: activeLayout, grid: activeGrid });
+                }
+                return true;
+            }
+            disconnectActive();
+            const chart = findChart();
+            if (chart && chart.grid) {
+                ensureCss();
+                activeLayout = chart.layout;
+                activeGrid = chart.grid;
+                ensureControlBar(chart);
+                updateRevenueOverlays();
+                observeGameGrid(activeGrid);
+                return true;
+            }
+            return false;
+        }
+
+        disconnectAll();
+        return false;
+    }
+
+    function scheduleAttachCheck() {
+        if (attachRaf) return;
+        attachRaf = requestAnimationFrame(() => {
+            attachRaf = 0;
+            tryAttach();
+        });
+    }
+
+    function startPageObserver() {
+        if (!isGamePage() && !isChartsPage()) {
+            disconnectAll();
+            return;
+        }
+        ensureCss();
+        tryAttach();
+        if (pageObserver) return;
+
+        const root = document.documentElement || document.body;
+        if (!root) {
+            document.addEventListener('DOMContentLoaded', startPageObserver, { once: true });
             return;
         }
 
-        const game = gamePageTarget();
-        if (game && !game.container.hasAttribute('data-revenue-observed')) {
-            game.container.setAttribute('data-revenue-observed', 'true');
-            console.log("Revenue: game page carousel found and observed.");
-            updateRevenueOverlays();
-            observeGameCarousel(game.container);
-            stopAttachObserver();
+        // O(1) early-return while active target is connected; catches any ancestor unmount,
+        // carousel replacement, or control-bar removal with zero steady-state queries.
+        pageObserver = new MutationObserver(() => {
+            if (isTargetConnected()) return;
+            scheduleAttachCheck();
+        });
+        pageObserver.observe(root, { childList: true, subtree: true });
+    }
+
+    function onRouteChange() {
+        prefetchedGameId = null;
+        if (!isGamePage() && !isChartsPage()) {
+            disconnectAll();
+            return;
         }
+        startPageObserver();
+        // Re-check next frame after React commits any grid/carousel swap.
+        scheduleAttachCheck();
     }
 
-    function initialize() {
-        console.log("Initializing Revenue script...");
-        registerSettingsMenu();
-        attachObserver = new MutationObserver(tryAttach);
-        attachObserver.observe(document.body, { childList: true, subtree: true });
-        tryAttach(); // try once immediately
-    }
+    // Cross-tab instant cache sync (provider-namespaced)
+    window.addEventListener('storage', (e) => {
+        if (!e || e.key !== getCacheKey()) return;
+        if (e.newValue === null) {
+            revDisplay.clear();
+            revTime.clear();
+            scheduleUpdateRevenueOverlays();
+        } else if (mergeCacheJson(e.newValue)) {
+            schedulePaintOnly();
+        }
+    });
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', initialize);
+    if (typeof window.navigation !== 'undefined' && window.navigation && window.navigation.addEventListener) {
+        window.navigation.addEventListener('currententrychange', onRouteChange);
     } else {
-        initialize();
+        window.addEventListener('popstate', onRouteChange);
+        window.addEventListener('hashchange', onRouteChange);
     }
 
+    // Hydrate shared localStorage cache once at document-start for instant 0ms hits
+    loadCache();
+    registerSettingsMenu();
+    startPageObserver();
 })();

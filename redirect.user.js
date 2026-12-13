@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         Roblox Charts Redirect
 // @namespace    https://github.com/CountMyBands/Userscripts
-// @version      1.1
+// @version      1.2
 // @description  Rewrites /charts links to open the all-device, all-country view
 // @author       CountMyBands
 // @homepageURL  https://github.com/CountMyBands/Userscripts
 // @icon         https://www.roblox.com/favicon.ico
 // @match        https://www.roblox.com/*
 // @grant        none
-// @run-at       document-idle
+// @noframes
+// @run-at       document-start
 // @downloadURL  https://raw.githubusercontent.com/CountMyBands/Userscripts/main/redirect.user.js
 // @updateURL    https://raw.githubusercontent.com/CountMyBands/Userscripts/main/redirect.user.js
 // ==/UserScript==
@@ -16,36 +17,45 @@
 (function() {
     'use strict';
 
-    console.log("Redirect started.");
+    const TARGET = '/charts/?device=all&country=all';
+    const SELECTOR = 'a[href="/charts"],a[href="/charts/"],a[href="https://www.roblox.com/charts"],a[href="https://www.roblox.com/charts/"]';
 
-    // Function to update href of /charts links
-    function updateLinks(links) {
-        links.forEach(link => {
-            if (link.getAttribute('href') === '/charts') {
-                link.setAttribute('href', '/charts/?device=all&country=all');
-            }
-        });
+    function isChartsHref(href) {
+        return href === '/charts' ||
+            href === '/charts/' ||
+            href === 'https://www.roblox.com/charts' ||
+            href === 'https://www.roblox.com/charts/';
     }
 
-    // Select all <a> elements on the page
-    const links = document.querySelectorAll('a');
-    updateLinks(links);
+    function rewriteEventTarget(event) {
+        const t = event.target;
+        const el = t && (t.nodeType === 1 ? t : t.parentElement);
+        if (!el) return;
+        const link = el.closest('a');
+        if (link && isChartsHref(link.getAttribute('href'))) {
+            link.setAttribute('href', TARGET);
+        }
+    }
 
-    // Create a MutationObserver to listen for new <a> elements being added
-    const observer = new MutationObserver(mutations => {
-        mutations.forEach(mutation => {
-            mutation.addedNodes.forEach(node => {
-                if (node.nodeType === 1) { // Ensure it's an element node
-                    if (node.nodeName === 'A') {
-                        updateLinks([node]);
-                    } else if (node.querySelectorAll) {
-                        updateLinks(node.querySelectorAll('a'));
-                    }
-                }
-            });
-        });
-    });
+    function rewriteExisting() {
+        const links = document.querySelectorAll(SELECTOR);
+        for (let i = 0; i < links.length; i++) {
+            links[i].setAttribute('href', TARGET);
+        }
+    }
 
-    // Start observing the document for added nodes
-    observer.observe(document.body, { childList: true, subtree: true });
+    // Event delegation catches dynamically added links with zero MutationObserver overhead.
+    const opts = { capture: true, passive: true };
+    document.addEventListener('mouseover', rewriteEventTarget, opts);
+    document.addEventListener('pointerdown', rewriteEventTarget, opts);
+    document.addEventListener('mousedown', rewriteEventTarget, opts);
+    document.addEventListener('click', rewriteEventTarget, opts);
+    document.addEventListener('focusin', rewriteEventTarget, opts);
+    document.addEventListener('contextmenu', rewriteEventTarget, opts);
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', rewriteExisting, { once: true });
+    } else {
+        rewriteExisting();
+    }
 })();
