@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Roblox Charts Revenue
 // @namespace    https://github.com/CountMyBands/Userscripts
-// @version      2.5
+// @version      2.6
 // @description  Adds estimated revenue to game thumbnails on the Roblox charts page and game pages
 // @author       CountMyBands
 // @homepageURL  https://github.com/CountMyBands/Userscripts
@@ -676,28 +676,38 @@
         return out;
     }
 
+    function classicUniverseId(tile) {
+        const a = tile.querySelector('a.game-card-link');
+        return (a && NUMERIC_ID_RE.test(a.id)) ? a.id : null;
+    }
+
+    function sduiUniverseId(tile) {
+        const a = tile.querySelector('a.sdui-game-tile-primary[href]');
+        const m = a ? UNIVERSE_ID_RE.exec(a.href) : null;
+        return m ? m[1] : null;
+    }
+
+    function insertControlsBeforeGrid(bar, grid) {
+        if (!grid || !grid.parentNode) return false;
+        grid.parentNode.insertBefore(bar, grid);
+        return true;
+    }
+
+    function insertControlsAfterHeading(bar, grid) {
+        const heading = document.querySelector('h1');
+        if (!heading || !heading.parentNode) return insertControlsBeforeGrid(bar, grid);
+        heading.parentNode.insertBefore(bar, heading.nextSibling);
+        return true;
+    }
+
     const LAYOUTS = [
         {
             name: 'classic',
             grid: () => document.querySelector('div[data-testid="game-grid"]'),
             tiles: (grid) => grid.querySelectorAll('div[data-testid="game-tile"]'),
-            universeId: (tile) => {
-                const a = tile.querySelector('a.game-card-link');
-                return (a && NUMERIC_ID_RE.test(a.id)) ? a.id : null;
-            },
+            universeId: classicUniverseId,
             thumb: (tile) => tile.querySelector('.game-card-thumb-container'),
-            insertControls: (bar, grid) => {
-                const heading = document.querySelector('h1');
-                if (heading && heading.parentNode) {
-                    heading.parentNode.insertBefore(bar, heading.nextSibling);
-                    return true;
-                }
-                if (grid && grid.parentNode) {
-                    grid.parentNode.insertBefore(bar, grid);
-                    return true;
-                }
-                return false;
-            },
+            insertControls: insertControlsAfterHeading,
         },
         {
             name: 'sdui',
@@ -706,18 +716,34 @@
                 return item ? item.parentElement : null;
             },
             tiles: (grid) => directTilesByTestId(grid, 'collection-grid-item'),
-            universeId: (tile) => {
-                const a = tile.querySelector('a.sdui-game-tile-primary[href]');
-                if (!a) return null;
-                const m = UNIVERSE_ID_RE.exec(a.href);
-                return m ? m[1] : null;
-            },
+            universeId: sduiUniverseId,
             thumb: (tile) => tile.querySelector('[data-testid="sdui-tile-image-container"]'),
-            insertControls: (bar, grid) => {
-                if (!grid || !grid.parentNode) return false;
-                grid.parentNode.insertBefore(bar, grid);
-                return true;
+            insertControls: insertControlsBeforeGrid,
+        },
+        // Charts front page: rows of carousels instead of one grid. These come last so a
+        // single-chart page always matches its own grid first.
+        {
+            name: 'classic-front',
+            grid: () => {
+                const row = document.querySelector('div[data-testid="game-carousel"]');
+                const list = row && row.closest('.games-list-container');
+                return list ? list.parentElement : null;
             },
+            tiles: (grid) => grid.querySelectorAll('div[data-testid="game-tile"]'),
+            universeId: classicUniverseId,
+            thumb: (tile) => tile.querySelector('.game-card-thumb-container'),
+            insertControls: insertControlsAfterHeading,
+        },
+        {
+            name: 'sdui-front',
+            grid: () => {
+                const link = document.querySelector('.charts-sdui-page [data-testid="collection-carousel-item"] a.sdui-game-tile-primary');
+                return link ? link.closest('.charts-sdui-page') : null;
+            },
+            tiles: (grid) => grid.querySelectorAll('[data-testid="collection-carousel-item"]'),
+            universeId: sduiUniverseId,
+            thumb: (tile) => tile.querySelector('[data-testid="sdui-tile-image-container"]'),
+            insertControls: insertControlsBeforeGrid,
         },
     ];
 
